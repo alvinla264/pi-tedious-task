@@ -1,0 +1,22 @@
+{
+  "name": "pi-tedious-task",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Run long commands in the background from Pi without flooding its context.",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/tedious_task.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node test/smoke.mjs"
+  }
+}
