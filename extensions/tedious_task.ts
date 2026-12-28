@@ -44,14 +44,10 @@
  * Two ways to collect the result of the same task:
  *
  *   - ASYNC (default): call `task` and move on to other work. When the OS
- *     process exits, the extension pushes a completion message via
- *     pi.sendUserMessage(..., { deliverAs: "followUp" }), waking the model.
- *     The push happens only when pi reports the agent idle (ctx.isIdle());
- *     if the exit lands mid-turn the completion is held and delivered on the
- *     next agent_settled. A notification queued behind a long turn (the agent
- *     blocked in task_wait on something else) would be read hours later,
- *     stale. If a task_wait claims the job first, the held completion is
- *     dropped.
+ *     process exits, Pi receives a custom steering message. A busy agent
+ *     sees it at the next eligible tool boundary; an idle agent starts a turn.
+ *     If task_wait claims the job before it exits, there is no separate message.
+ *
  *   - BLOCKING (discouraged): call `task` with async_notify=false, then
  *     `task_wait` — only when the user explicitly wants the model to block.
  *
@@ -96,7 +92,7 @@ import { Type } from "typebox";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, openSync, closeSync, accessSync, constants, readSync, fstatSync, writeSync, symlinkSync, renameSync, unlinkSync, } from "node:fs";
 import { join, resolve, basename } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { PiJobStateWriter, type PiJobCounts } from "./lib/shepherdr-task-state.ts";
 
@@ -137,20 +133,20 @@ interface Job {
 	failSignature: boolean;
 	/** Optional failure-signature regex (preset/param override); null = default. */
 	errorRegex: RegExp | null;
-	/** Live extension ctx for this job, used to ask pi whether it is idle. */
-	ctx?: IdleProbe;
 }
 
 const jobs = new Map<string, Job>();
 
-/** Logs + status files live under the project config dir so they survive restarts. */
+const TASKS_ROOT = join(tmpdir(), "pi-tasks");
+
+/** Logs and status files survive Pi restarts within the same boot. */
 function tasksDir(cwd: string): string {
 	// Logs live in /tmp (ephemeral by nature — wiped on reboot) in a per-project
 	// subdir so different projects never collide. The hash disambiguates
 	// same-named directories at different paths.
 	const abs = resolve(cwd);
 	const hash = createHash("sha1").update(abs).digest("hex").slice(0, 10);
-	const dir = join("/tmp", "pi-tasks", `${basename(abs) || "root"}-${hash}`);
+	const dir = join(TASKS_ROOT, `${basename(abs) || "root"}-${hash}`);
 	mkdirSync(dir, { recursive: true });
 	return dir;
 }
@@ -160,7 +156,7 @@ function newJobId(): string {
 }
 
 /** Global fixed path: always points at the newest task, any project. */
-const GLOBAL_TAIL_LINK = join("/tmp", "pi-tasks", "current");
+const GLOBAL_TAIL_LINK = join(TASKS_ROOT, "current");
 
 /**
  * Atomically retarget a symlink (symlink to temp + rename). Atomicity matters:
@@ -502,41 +498,10 @@ function buildDetachedSleepCommand(seconds: number): string {
 	);
 }
 
-// Grace period before pushing the completion notification. This closes the
-// race where the task exits while the model is still reasoning between its
-// Jobs whose completion arrived while the agent was mid-turn. Pushing a
-// followUp then would queue it behind the current turn, and it would only be
-// read whenever that turn finally ends — possibly hours later if the agent is
-// blocked in task_wait on some other job. By then it is stale. Instead we hold
-// the completion and deliver it at the next agent_settled boundary, when the
-// session is idle: the message then starts a fresh turn and is read at once.
-// A task_wait that claims the job sets notifyOnExit = false, so a job the
-// agent already has an inline result for is dropped instead of delivered.
-//
-// Held completions also expire: a task that finished long ago and was never
-// picked up is stale news, so it is dropped at flush time rather than waking
-// the agent (PI_TASK_NOTIFY_TTL_MS, default 10 min; 0 disables).
-const NOTIFY_TTL_MS = (() => {
-	const v = Number(process.env.PI_TASK_NOTIFY_TTL_MS);
-	return Number.isFinite(v) && v >= 0 ? v : 10 * 60_000;
-})();
-const pendingNotify = new Set<Job>();
+const AWAIT_COMPLETION =
+	"Pi will notify you automatically. Continue independent work, or end this turn if you're blocked on the result. Do not poll task_status or task_list, sleep, or call task_wait just to check whether the job finished.";
 
-// Whether an agent loop is currently running. Only a FALLBACK for the rare
-// case where a job has no ctx: the authoritative check is ctx.isIdle(), which
-// reads pi's own state. Kept fresh from the lifecycle events below.
-let agentBusy = false;
-
-/** The slice of ExtensionContext this extension needs: pi's own idle state. */
-interface IdleProbe {
-	isIdle(): boolean;
-	sessionManager?: { getSessionId(): string };
-}
-
-// Appended to task_wait results so the model treats them as authoritative.
-// With the idle gate, a claimed job's notification is dropped rather than
-// delivered; the wording still covers the case where one was already in the
-// transcript (e.g. delivered in an earlier idle window).
+// A steering message already handed to Pi cannot be retracted by task_wait.
 const WAIT_SUPERSEDES_NOTE =
 	"\n\n(This result came from task_wait and is authoritative. Any completion notification for this task is superseded by it — if one still arrives, it is stale: discard it.)";
 
@@ -721,7 +686,7 @@ function persistStatus(job: Job): void {
 }
 
 /** Module-level reference so the exit callback can reach the pi handle. */
-let pi_send: (job: Job) => void = () => {};
+let notifyCompletion: (job: Job) => void = () => {};
 let publishJobs: () => void = () => {};
 let jobBridgeOwner: string | undefined;
 
@@ -733,7 +698,7 @@ function startTask(
 	ctxCwd: string,
 	spec: ResolvedCommand,
 	notifyOnExit: boolean,
-	ctx: IdleProbe | undefined,
+	sessionId: string,
 ): { job: Job } | { error: string } {
 	const jobId = newJobId();
 	const dir = tasksDir(ctxCwd);
@@ -809,14 +774,14 @@ function startTask(
 
 	const job: Job = {
 		jobId,
-		sessionId: ctx?.sessionManager?.getSessionId(),
+		sessionId,
 		bridgeOwner: jobBridgeOwner,
 		label: spec.label,
 		commandLine: `${spec.command} ${spec.args.join(" ")}`.trim(),
 		cwd: spec.cwd,
 		logPath, statusPath,
 		proc, pid: proc.pid, status: "running", exitCode: null, startTs: Date.now(),
-		exitPromise, notifyOnExit, errorRegex: spec.errorRegex, ctx,
+		exitPromise, notifyOnExit, errorRegex: spec.errorRegex,
 		logTruncated: false, failSignature: false,
 		/** Verdict override regex (null = built-in default). */
 		failRegex: spec.failRegex,
@@ -860,17 +825,7 @@ function startTask(
 		resolveExit(code);
 		persistStatus(job);
 
-		if (job.notifyOnExit) {
-			// Ask pi directly whether the agent is idle instead of inferring it.
-			// ctx.isIdle() is pi's own state (!agentRunActive && !compacting), so
-			// it cannot drift the way an event-derived flag can. Only push when
-			// idle: a push delivered mid-turn is queued behind the turn and read
-			// whenever that turn ends — possibly hours later, stale. Otherwise
-			// hold the completion until the agent_settled boundary.
-			const idle = job.ctx ? job.ctx.isIdle() : !agentBusy;
-			if (idle) pi_send(job);
-			else pendingNotify.add(job);
-		}
+		if (job.notifyOnExit) notifyCompletion(job);
 		publishJobs();
 	});
 	jobs.set(jobId, job);
@@ -889,16 +844,13 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 	jobBridgeOwner = bridgeOwner;
 	let bridgeSession: string | undefined;
 	let bridgeActive = false;
-	// Cover the notification-to-next-turn handoff without an indefinite waiting lease.
+	// Cover the queue-to-delivery handoff without an indefinite waiting lease.
 	const sentNotifications = new Map<string, number>();
 	const bridgeCounts = (): PiJobCounts => {
 		const mine = [...jobs.values()].filter((j) => j.sessionId === bridgeSession && j.bridgeOwner === bridgeOwner);
 		const running = mine.filter((j) => j.status === "running");
 		const auto = running.filter((j) => j.notifyOnExit);
-		const pending = mine.filter((j) => j.notifyOnExit && (
-			(pendingNotify.has(j) && (!NOTIFY_TTL_MS || !j.endTs || Date.now() - j.endTs <= NOTIFY_TTL_MS)) ||
-			Date.now() < (sentNotifications.get(j.jobId) ?? 0)
-		));
+		const pending = mine.filter((j) => j.notifyOnExit && Date.now() < (sentNotifications.get(j.jobId) ?? 0));
 		return { phase: bridgeActive ? "active" : "idle", running: running.length, autoWake: auto.length,
 			completionPending: pending.length, oldestStartedAt: auto.length ? Math.min(...auto.map((j) => j.startTs)) : 0 };
 	};
@@ -922,72 +874,35 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 		return { action: "transform" as const, text: match[2] };
 	});
 	pi.on("tool_execution_end", async () => publishJobs());
-	pi_send = (job: Job) => {
+	notifyCompletion = (job: Job) => {
 		if (job.sessionId !== bridgeSession || job.bridgeOwner !== bridgeOwner) return;
 		sentNotifications.set(job.jobId, Date.now() + 30_000);
 		publishJobs();
-		pi.sendUserMessage(summarize(job), { deliverAs: "followUp" });
+		// Pi steers an active run at its next tool boundary, or starts a turn if idle.
+		pi.sendMessage({
+			customType: "tedious-task-completion",
+			content: summarize(job),
+			display: true,
+			details: { jobId: job.jobId },
+		}, { deliverAs: "steer", triggerTurn: true });
 	};
 
-	// Idle gate: track whether an agent loop is running. Completions that land
-	// mid-turn are held in pendingNotify and released here.
-	//
-	// IMPORTANT: never push from inside the agent_settled dispatch. While that
-	// handler runs pi keeps _isEmittingAgentSettled = true, and sendUserMessage
-	// then routes the prompt into _deferredSettledActions instead of starting a
-	// turn. Those deferred actions are only drained by a LATER settle, so the
-	// notification would sit in the Follow Up queue until the user typed
-	// something. flushPending therefore waits for a genuinely idle session
-	// (ctx.isIdle()), retrying briefly while a run is still winding down.
-	let flushTimer: NodeJS.Timeout | undefined;
-	const flushPending = (ctx: IdleProbe | undefined, attempt = 0): void => {
-		if (pendingNotify.size === 0) return;
-		if (flushTimer) return; // a flush is already scheduled
-		const delay = attempt === 0 ? 25 : Math.min(25 * attempt, 250);
-		flushTimer = setTimeout(() => {
-			flushTimer = undefined;
-			// Still running (or still inside the settle dispatch, which also
-			// reports not-idle)? Retry shortly, bounded so we never spin.
-			if (ctx && !ctx.isIdle() && attempt < 12) {
-				flushPending(ctx, attempt + 1);
-				return;
-			}
-			const ready = [...pendingNotify].filter((job) => {
-				if (!job.notifyOnExit) return false;
-				if (NOTIFY_TTL_MS > 0 && job.endTs && Date.now() - job.endTs > NOTIFY_TTL_MS) {
-					// Stale: the agent has moved on. Drop instead of waking it.
-					return false;
-				}
-				return true;
-			});
-			pendingNotify.clear();
-			for (const job of ready) pi_send(job);
-		}, delay);
-		flushTimer.unref?.();
-	};
-
+	pi.on("message_start", ({ message }) => {
+		if (message.role !== "custom" || message.customType !== "tedious-task-completion") return;
+		const jobId = (message.details as { jobId?: string } | undefined)?.jobId;
+		if (jobId && sentNotifications.delete(jobId)) publishJobs();
+	});
 	pi.on("agent_start", async () => {
-		agentBusy = true;
 		bridgeActive = true;
-		sentNotifications.clear();
 		publishJobs();
 	});
-	pi.on("agent_settled", async (_event, ctx) => {
-		agentBusy = false;
+	pi.on("agent_settled", async () => {
 		bridgeActive = false;
 		publishJobs();
-		flushPending(ctx);
 	});
-
-	// Backstop: if agent_settled never fires for a run, flush at the next turn
-	// boundary instead, so a held completion can never be stranded. A push from
-	// here lands while a turn IS running, so pi queues it as a followUp that the
-	// loop consumes at the end of that turn — correct, not stranded.
-	pi.on("before_agent_start", async (_event, ctx) => {
-		agentBusy = true;
+	pi.on("before_agent_start", async () => {
 		bridgeActive = true;
 		publishJobs();
-		flushPending(ctx);
 	});
 
 	// ---- bash guidance patch ----------------------------------------------
@@ -1050,15 +965,14 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 		name: "task",
 		label: "Task (async)",
 		description:
-			"Start a LONG-RUNNING command in the BACKGROUND (builds, clones, migrations, test suites, flashes, rsyncs — anything slow). ASYNC BY DEFAULT: returns {jobId, log} immediately and you are WOKEN with a completion message when it finishes — delivered at the next idle moment, so it is never queued behind a long turn — so after starting, move on to other work and do NOT call task_wait. Output goes to a log file, NOT the conversation. WHAT to run (mutually exclusive, preset wins): (1) preset — a named shortcut the user configured in tasks.json; (2) command + args + cwd — anything else, including repo-local scripts like './build.sh'. Do NOT use this for quick commands — that's the bash tool.",
+			"Start a LONG-RUNNING command in the BACKGROUND (builds, clones, migrations, test suites, flashes, rsyncs — anything slow). ASYNC BY DEFAULT: returns {jobId, log} immediately. On completion, Pi steers the current run at the next eligible tool boundary or wakes you if idle. Move on to other work and do NOT poll or call task_wait. Full output goes to a log file. WHAT to run (mutually exclusive, preset wins): (1) preset — a named shortcut the user configured in tasks.json; (2) command + args + cwd — anything else, including repo-local scripts like './build.sh'. Do NOT use this for quick commands — that's the bash tool.",
 		promptSnippet: "Run long-running commands (builds, clones, migrations, suites) in the background; output is logged to a file, not returned.",
 		promptGuidelines: [
-			"ASYNC IS THE DEFAULT AND PREFERRED MODE: once `task` returns a jobId, continue with other work — the completion message wakes you automatically (at the end of the turn in progress, if the task finishes mid-turn).",
-			"Do NOT call task_wait right after task; that blocks you for no benefit.",
+			`With automatic notifications enabled: ${AWAIT_COMPLETION}`,
 			"Use `task` for anything that may take more than a few seconds; use bash for quick commands.",
 			"Prefer `preset` over constructing a raw command — it's what the user configured.",
-			"Never cat/tail the log file yourself — `task_status` and the completion message already extract failures.",
-			"Check `task_list` to see what's already in flight before starting more work.",
+			"Use the failure excerpt in the completion message before opening the full log.",
+			"Use `task_list` to find an unknown job ID or avoid starting a duplicate, not to wait for a known job.",
 		],
 		parameters: Type.Object({
 			preset: Type.Optional(Type.String({
@@ -1080,15 +994,13 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 				description: "Optional regex: if the log matches it, the task is marked FAILED even when it exits 0 (catches build wrappers that swallow make's exit status). Defaults to strong built-in make-fatal patterns; set to \"\" to disable.",
 			})),
 			async_notify: Type.Optional(Type.Boolean({
-				description: "true (default): wake me with a completion message when done. false: I will call task_wait to block.",
+				description: "true (default): notify the agent on completion, even during an active run. false: send no automatic completion message.",
 			})),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const spec = resolveTaskSpec(params, ctx.cwd, ctx.isProjectTrusted());
 			const notify = params.async_notify ?? true;
-
-
-			const r = startTask(ctx.cwd, spec, notify, ctx);
+			const r = startTask(ctx.cwd, spec, notify, ctx.sessionManager.getSessionId());
 			if ("error" in r) {
 				throw new Error(r.error);
 			}
@@ -1101,6 +1013,7 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 					global_tail: GLOBAL_TAIL_LINK,
 					tail_hint: "tail -F <tail> follows whatever task started last",
 					notify_on_exit: notify,
+					next_step: notify ? AWAIT_COMPLETION : "Automatic completion notifications are disabled for this job.",
 				}) }],
 				details: { jobId: j.jobId, log: j.logPath },
 			};
@@ -1135,12 +1048,9 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 			const job = jobs.get(params.jobId);
 			if (!job) throw new Error(`No such job: ${params.jobId}`);
 			if (job.status !== "running") {
-				// Claim the notification even though the job already finished: the
-				// exit callback may have armed the grace timer moments ago (the task
-				// exited while the model was still composing this tool call).
-				// Without this, that timer finds notifyOnExit still true and pushes
-				// a notification that this inline result has already superseded.
+				// An already queued message cannot be withdrawn; mark this result authoritative.
 				job.notifyOnExit = false;
+				publishJobs();
 				return { content: [{ type: "text", text: summarize(job) + WAIT_SUPERSEDES_NOTE }], details: {} };
 			}
 
@@ -1170,7 +1080,7 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 					// Timeout: release the claim so the async path can still notify.
 					job.notifyOnExit = wasNotifying;
 					return {
-						content: [{ type: "text", text: `Task ${job.jobId} still running after ${Math.round(timeoutMs / 1000)}s. It continues in the background; you'll be notified on completion. Use task_status to check.` }],
+						content: [{ type: "text", text: `Task ${job.jobId} still running after ${Math.round(timeoutMs / 1000)}s. ${wasNotifying ? AWAIT_COMPLETION : "Automatic completion notifications are disabled for this job."}` }],
 						details: {},
 					};
 				}
@@ -1187,10 +1097,10 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 		name: "task_status",
 		label: "Task Status",
 		description:
-			"Check the status of a background task. Cheap. Returns {status: running|success|error|stopped}. On failure includes a focused excerpt and the log path. On running, optionally include last N lines (default 0 = none).",
-		promptSnippet: "Cheap status check for a background task; returns minimal output, with a failure excerpt only on failure.",
+			"Use only when the user asks for a task update or to recover a missed completion after Pi restarts or when there is evidence delivery failed. Elapsed time alone is not a reason to check. Returns {status: running|success|error|stopped} with a focused failure excerpt or an optional log tail.",
+		promptSnippet: "Inspect a job only on user request or to recover a missed completion; never poll for completion.",
 		promptGuidelines: [
-			"Prefer this over reading the log file directly.",
+			`For normal async jobs: ${AWAIT_COMPLETION}`,
 			"On failure, read the excerpt; only open the full log if the excerpt is insufficient.",
 		],
 		parameters: Type.Object({
@@ -1222,6 +1132,7 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 				const lines = text.split(/\r?\n/).slice(-tail).join("\n");
 				body += `\n\n--- last ${tail} lines ---\n${lines}`;
 			}
+			if (job.status === "running" && job.notifyOnExit) body += `\n\n${AWAIT_COMPLETION}`;
 			return {
 				content: [{ type: "text", text: body }],
 				details: { jobId: job.jobId, status: job.status, log: job.logPath },
@@ -1260,7 +1171,7 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 		promptSnippet: "List background tasks (running and finished) with id, label, status, and log path.",
 		promptGuidelines: [
 			"Call this instead of guessing job ids.",
-			"Use task_status for detail on one job; this is the overview.",
+			"Use this for an overview, not to poll for completion. Pi notifies automatically unless you opted out.",
 		],
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, _ctx) {
@@ -1280,8 +1191,8 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 		name: "task_silence",
 		label: "Task Silence",
 		description:
-			"Stop background tasks from notifying you. Use this when you have finished reporting on a batch of tasks: completion notifications that have not been delivered yet are dropped, and jobs named here will never wake you again. Pass jobId to silence one job, or all:true to silence every task in the session. Running commands are NOT killed (use task_stop for that).",
-		promptSnippet: "Suppress pending/future task completion notifications (does not kill the commands).",
+			"Stop background tasks from sending new completion messages. Messages already queued in Pi are not recalled. Pass jobId to silence one job, or all:true to silence every task in the session. Running commands are NOT killed (use task_stop for that).",
+		promptSnippet: "Suppress future task completion notifications (does not kill the commands).",
 		promptGuidelines: [
 			"Call this after you have delivered your final summary for a batch of background tasks, so their late completions do not wake you with redundant acknowledgements.",
 			"This only silences notifications; it does not stop the commands.",
@@ -1298,16 +1209,15 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 			if (!params.all && !targets[0]) throw new Error(`No such job: ${params.jobId}`);
 
 			let silenced = 0;
-			let dropped = 0;
 			for (const job of targets) {
 				if (!job) continue;
 				job.notifyOnExit = false;
-				if (pendingNotify.delete(job)) dropped++;
 				silenced++;
 			}
+			publishJobs();
 			return {
-				content: [{ type: "text", text: `Silenced notifications for ${silenced} task(s); dropped ${dropped} pending notification(s). Running commands were left alone.` }],
-				details: { silenced, dropped },
+				content: [{ type: "text", text: `Silenced future notifications for ${silenced} task(s). Running commands and messages already queued in Pi were left alone.` }],
+				details: { silenced },
 			};
 		},
 	});
@@ -1319,10 +1229,6 @@ export default function tediousTaskExtension(pi: ExtensionAPI) {
 		if (jobBridgeOwner === bridgeOwner) jobBridgeOwner = undefined;
 		publishJobs = () => {};
 		sentNotifications.clear();
-		if (flushTimer) clearTimeout(flushTimer);
-		flushTimer = undefined;
-		// Pending completions are moot once the session is gone.
-		pendingNotify.clear();
 		for (const job of jobs.values()) {
 			if (job.status === "running") {
 				killJob(job, "SIGTERM");

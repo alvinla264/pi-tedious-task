@@ -1,6 +1,6 @@
 # Tedious Task for Pi
 
-Run builds, test suites, and other long commands in the background. Pi gets a job ID instead of a wall of output, then receives a short completion summary when it is idle. Full output stays in a local log.
+Run builds, test suites, and other long commands in the background. Pi gets a job ID instead of a wall of output, then receives a short completion summary automatically, without polling. Full output stays in a local log.
 
 ## Install
 
@@ -28,12 +28,12 @@ Ask Pi: **“Run `make all` as a background task and let me know when it finishe
 | --- | --- |
 | `task` | Start a command or named preset and return its job ID and log path. |
 | `task_list` | List jobs in the current Pi runtime. |
-| `task_status` | Check progress or see a focused failure excerpt. |
+| `task_status` | Inspect a job only when the user asks for an update or when recovering a missed completion. Elapsed time alone is not a reason to check. |
 | `task_stop` | Stop a running job and its process group. |
 | `task_silence` | Suppress completion notifications without stopping jobs. |
 | `task_wait` | Wait for a specific job only when you explicitly want to block. |
 
-A task normally wakes Pi on completion. Pass `async_notify: false` to opt out. Logs and status files are stored under `/tmp/pi-tasks/`; run `tail -F /tmp/pi-tasks/current` in another terminal to follow the most recently started task. Logs are temporary and can contain sensitive command output. Commands run with your permissions and inherit Pi's environment; only run commands and presets you trust.
+On completion, the extension sends a steering message: a busy agent receives it at the next eligible tool boundary, and an idle agent wakes up. Once a job starts, the agent can do independent work or end its turn and wait for the message instead of polling. Pass `async_notify: false` to opt out. `task_silence` stops future notices but does not recall messages already queued in Pi. Logs and status files are stored under `${TMPDIR:-/tmp}/pi-tasks/`; run `tail -F "${TMPDIR:-/tmp}/pi-tasks/current"` in another terminal to follow the most recently started task. Logs are temporary and can contain sensitive command output. Commands run with your permissions and inherit Pi's environment; only run commands and presets you trust.
 
 ### Presets
 
@@ -51,7 +51,7 @@ Then ask Pi to run the `build` preset. Restart Pi after changing a loaded preset
 
 ## Development
 
-Run `npm test` with `pi` on your PATH. The smoke test checks tool registration in an isolated, offline Pi session without credentials or a model call.
+Run `npm test` with `pi` on your PATH. The tests check tool registration and completion dispatch in isolated, offline Pi sessions without credentials or model calls.
 
 ## Contributing
 
