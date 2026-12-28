@@ -10,7 +10,7 @@ const sandbox = mkdtempSync(join(tmpdir(), 'pi-tedious-task-smoke-'));
 const agentDir = join(sandbox, 'agent');
 const probe = join(sandbox, 'probe.ts');
 const resultFile = join(sandbox, 'tools.json');
-const env = { ...process.env, HOME: sandbox, XDG_CONFIG_HOME: join(sandbox, 'config'), PI_OFFLINE: '1' };
+const env = { ...process.env, HOME: sandbox, TMPDIR: sandbox, XDG_CONFIG_HOME: join(sandbox, 'config'), PI_OFFLINE: '1' };
 delete env.HERDR_ENV;
 
 function pi(args, input = '') {
@@ -33,16 +33,25 @@ try {
       });
     }
   `);
-  const output = pi([
+  const rpcArgs = [
     '--mode', 'rpc', '--no-session', '--offline', '--no-context-files',
-    '--no-skills', '--no-themes', '--no-prompt-templates', '-e', probe,
-  ], '{"type":"get_state"}\n');
+    '--no-skills', '--no-themes', '--no-prompt-templates',
+  ];
+  const getState = '{"type":"get_state"}\n';
+  const output = pi([...rpcArgs, '-e', probe], getState);
   assert.doesNotMatch(output, /Failed to load extension|Extension error/i);
   const tools = JSON.parse(readFileSync(resultFile, 'utf8'));
   for (const name of ['task', 'task_list', 'task_status', 'task_stop', 'task_silence', 'task_wait']) {
     assert.ok(tools.includes(name), `Missing tool: ${name}\n${output}`);
   }
   console.log('Installed the local Pi package and verified all six task tools.');
+
+  const notificationOutput = pi([
+    ...rpcArgs, '--no-extensions', '-e', join(root, 'test/notifications.ts'),
+  ], getState);
+  assert.doesNotMatch(notificationOutput, /Failed to load extension|Extension error/i);
+  assert.equal(readFileSync(join(sandbox, 'notifications.ok'), 'utf8'), 'ok');
+  console.log('Verified active and idle notification dispatch, wait claiming, and silence.');
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
 }
