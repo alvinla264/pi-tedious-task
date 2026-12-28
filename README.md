@@ -4,16 +4,18 @@ Run builds, test suites, and other long commands in the background. Pi gets a jo
 
 ## Install
 
-Tested on Linux with Pi 1.11.0. From this checkout:
+With Pi installed, run this in your terminal from any directory:
 
 ```sh
-pi install "$PWD"
+pi install git:github.com/alvinla264/pi-tedious-task
 ```
 
-To try it without changing your Pi settings:
+Pi fetches and loads the extension directly from GitHub. No manual clone, `npm install`, or build is needed. Start a new Pi session to use it. Tested on Linux with Pi 1.11.0.
+
+To try it for one session without adding it to your Pi settings:
 
 ```sh
-pi -e ./extensions/tedious_task.ts
+pi -e git:github.com/alvinla264/pi-tedious-task
 ```
 
 If you already have a standalone copy in `~/.pi/agent/extensions/`, disable that copy before loading the package to avoid duplicate tools.
@@ -50,6 +52,12 @@ Then ask Pi to run the `build` preset. Restart Pi after changing a loaded preset
 ## Development
 
 Run `npm test` with `pi` on your PATH. The smoke test checks tool registration in an isolated, offline Pi session without credentials or a model call.
+
+## Contributing
+
+Bug reports and pull requests are welcome. For a bug report, include your Pi version, operating system, and steps to reproduce. Run `npm test` before submitting extension or packaging changes.
+
+Follow the [commit and pull request guidelines](AGENTS.md) for Conventional Commits and the required `[Problem]`, `[Solution]`, and `[Self-Test Report]` sections.
 
 ## License
 
