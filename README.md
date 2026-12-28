@@ -53,4 +53,4 @@ Run `npm test` with `pi` on your PATH. The smoke test checks tool registration i
 
 ## License
 
-No open-source license has been selected yet.
+[MIT](LICENSE).

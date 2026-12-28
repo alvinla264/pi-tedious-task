@@ -2,6 +2,11 @@
   "name": "pi-tedious-task",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alvinla264/pi-tedious-task.git"
+  },
   "description": "Run long commands in the background from Pi without flooding its context.",
   "type": "module",
   "keywords": [
